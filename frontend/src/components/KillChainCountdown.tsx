@@ -37,17 +37,15 @@ function computeBreachEstimate(
 ): BreachEstimate | null {
   if (!timeline || timeline.length === 0) return null;
 
-  // ── Priority 1: Use backend's pre-computed lead_time_seconds ──────────────
-  if (leadTimeSeconds && leadTimeSeconds > 0) {
+  const peakProb = Math.max(...timeline.map((p) => p.infiltrationProbability), 0);
+
+  // ── Priority 1: Use backend's pre-computed lead_time_seconds when threat is elevated ──
+  if (leadTimeSeconds && leadTimeSeconds > 0 && peakProb >= threshold) {
     const projectedPoints = timeline.filter((p) => p.isProjection);
     const latestStage =
       projectedPoints[0]?.predictedMitreStage ||
       timeline[timeline.length - 1]?.predictedMitreStage ||
       "Initial Access";
-    const peakProb = Math.max(
-      ...timeline.map((p) => p.infiltrationProbability),
-      0
-    );
     return {
       secondsTotal: leadTimeSeconds,
       mitreStagePredicted: latestStage,
@@ -152,7 +150,7 @@ export function KillChainCountdown({
     ? Math.min(100, (elapsed / estimate.secondsTotal) * 100)
     : 0;
 
-  const isBreached = remainingSeconds === 0 && estimate !== null && estimate.secondsTotal > 0;
+  const isBreached = remainingSeconds === 0 && estimate !== null;
   const isImminent = remainingSeconds !== null && remainingSeconds > 0 && remainingSeconds <= 10;
   const stageColor = estimate
     ? (MITRE_COLOR[estimate.mitreStagePredicted] ?? "#ef4444")

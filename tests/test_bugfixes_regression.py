@@ -177,3 +177,135 @@ def test_restored_checkpoints_and_demo_predictions():
             assert pred_cls != "BENIGN", f"Expected attack for {fname}, got {pred_cls}"
         else:
             assert pred_cls == "BENIGN", f"Expected BENIGN for {fname}, got {pred_cls}"
+
+
+def test_server_load_assets_and_predict_sequence(monkeypatch):
+    """Verifies src.api.server imports cleanly and executes predict_sequence and ingest_telemetry_file."""
+    import asyncio
+    import types
+
+    if "fastapi" not in sys.modules:
+        try:
+            import fastapi  # noqa: F401
+        except ImportError:
+            class _DummyApp:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def add_middleware(self, *a, **kw):
+                    pass
+
+                def on_event(self, *a, **kw):
+                    return lambda fn: fn
+
+                def get(self, *a, **kw):
+                    return lambda fn: fn
+
+                def post(self, *a, **kw):
+                    return lambda fn: fn
+
+            class _HTTPException(Exception):
+                def __init__(self, status_code=500, detail=""):
+                    self.status_code = status_code
+                    self.detail = detail
+
+            fa = types.ModuleType("fastapi")
+            fa.FastAPI = _DummyApp
+            fa.HTTPException = _HTTPException
+            fa.UploadFile = object
+            fa.File = lambda *a, **kw: None
+            fa.Depends = lambda *a, **kw: None
+            fa.Security = lambda *a, **kw: None
+
+            fa_mw = types.ModuleType("fastapi.middleware")
+            fa_cors = types.ModuleType("fastapi.middleware.cors")
+            fa_cors.CORSMiddleware = object
+
+            fa_sec = types.ModuleType("fastapi.security")
+            fa_sec.HTTPBearer = lambda *a, **kw: None
+            fa_sec.HTTPAuthorizationCredentials = object
+
+            for name, mod in [
+                ("fastapi", fa),
+                ("fastapi.middleware", fa_mw),
+                ("fastapi.middleware.cors", fa_cors),
+                ("fastapi.security", fa_sec),
+            ]:
+                monkeypatch.setitem(sys.modules, name, mod)
+
+    if "pydantic" not in sys.modules:
+        try:
+            import pydantic  # noqa: F401
+        except ImportError:
+            class _FieldSpec:
+                def __init__(self, default=None):
+                    self.default = default
+
+            class _BaseModel:
+                def __init__(self, **kwargs):
+                    for base in reversed(self.__class__.__mro__):
+                        for k, v in base.__dict__.items():
+                            if k.startswith("_") or callable(v):
+                                continue
+                            val = v.default if isinstance(v, _FieldSpec) else v
+                            setattr(self, k, val)
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            pyd = types.ModuleType("pydantic")
+            pyd.BaseModel = _BaseModel
+            pyd.Field = lambda default=None, **kw: _FieldSpec(default)
+            monkeypatch.setitem(sys.modules, "pydantic", pyd)
+
+    if "sqlalchemy" not in sys.modules:
+        try:
+            import sqlalchemy  # noqa: F401
+        except ImportError:
+            class _NoopDBManager:
+                def save_incident(self, *a, **kw):
+                    return None
+
+                def get_all_incidents(self, limit=50):
+                    return []
+
+            db_mod = types.ModuleType("src.database")
+            db_inner = types.ModuleType("src.database.db")
+            _db_inst = _NoopDBManager()
+            db_mod.DatabaseManager = object
+            db_mod.IncidentRecord = object
+            db_mod.EvidenceRecord = object
+            db_mod.get_db_manager = lambda: _db_inst
+            db_inner.DatabaseManager = object
+            db_inner.IncidentRecord = object
+            db_inner.EvidenceRecord = object
+            db_inner.get_db_manager = lambda: _db_inst
+            monkeypatch.setitem(sys.modules, "src.database", db_mod)
+            monkeypatch.setitem(sys.modules, "src.database.db", db_inner)
+
+    sys.modules.pop("src.api.server", None)
+    import src.api.server as srv
+
+    srv.load_system_assets()
+    res_benign = srv.predict_sequence(srv.PredictRequest(scenario_id="1_BENIGN", k_steps=3))
+    assert res_benign["predicted_class"] == "BENIGN"
+    assert res_benign["threat_probability"] < 0.1
+    assert len(res_benign["k_step_rollout"]) == 3
+    assert "tabular_threat_prob" in res_benign["dual_engine_breakdown"]
+
+    res_bot = srv.predict_sequence(srv.PredictRequest(scenario_id="2_Bot", k_steps=3))
+    assert res_bot["predicted_class"] != "BENIGN"
+    assert res_bot["threat_probability"] > 0.5
+
+    class _DummyUploadFile:
+        def __init__(self, path: Path):
+            self.filename = path.name
+            self._bytes = path.read_bytes()
+
+        async def read(self):
+            return self._bytes
+
+    csv_ingest = asyncio.run(
+        srv.ingest_telemetry_file(_DummyUploadFile(PROJECT_ROOT / "demo_test_csvs" / "1_BENIGN_Normal_Enterprise_Traffic.csv"))
+    )
+    assert csv_ingest["status"] == "success"
+    assert csv_ingest["pcap_telemetry"] == {}

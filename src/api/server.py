@@ -32,7 +32,7 @@ import joblib
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, Security
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 # Add project root to sys.path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -262,8 +262,8 @@ def _extract_secondary_class_coefs(model: Any, target_class_idx: int) -> Optiona
     return None
 
 
-def _blend_and_calibrate(wm_probs: np.ndarray, step_vec: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Combines primary World Model and secondary LogReg probabilities, then applies Nelder-Mead calibration."""
+def _blend_and_calibrate(wm_probs: np.ndarray, step_vec: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns (sec_probs, blended_probs, calibrated_probs) for a single timestep."""
     if secondary_model is not None and hasattr(secondary_model, "predict_proba"):
         sec_raw = secondary_model.predict_proba(step_vec)[0]
         sec_p = np.zeros(len(classes_list), dtype=np.float32)
@@ -274,6 +274,7 @@ def _blend_and_calibrate(wm_probs: np.ndarray, step_vec: np.ndarray) -> Tuple[np
                 sec_p[c_idx] = sec_raw[idx]
         blended = 0.6 * wm_probs + 0.4 * sec_p
     else:
+        sec_p = wm_probs
         blended = wm_probs
 
     if optimal_class_weights_vec is not None and len(optimal_class_weights_vec) == len(blended):
@@ -283,7 +284,7 @@ def _blend_and_calibrate(wm_probs: np.ndarray, step_vec: np.ndarray) -> Tuple[np
             calibrated = calibrated / total
     else:
         calibrated = blended
-    return blended, calibrated
+    return sec_p, blended, calibrated
 
 
 def load_system_assets():
@@ -550,6 +551,7 @@ class PredictRequest(BaseModel):
     raw_csv_text: Optional[str] = Field(None, description="Raw CSV string content uploaded from frontend")
     k_steps: int = Field(4, ge=1, le=10, description="Future simulation horizon K")
     host_ip: str = Field("192.168.1.100", description="Originating host IP under monitoring")
+    is_standardized: Optional[bool] = Field(None, description="Optional override indicating state_sequence is already Z-scored")
 
 class ExplainRequest(BaseModel):
     state_sequence: Optional[List[List[float]]] = Field(None, description="Input state sequence (L, 84)")
@@ -768,7 +770,11 @@ def predict_sequence(req: PredictRequest):
         raise HTTPException(status_code=400, detail=f"Expected input shape (L, 84), got {raw_mat.shape}")
 
     # Section 6 Hardening: Prevent double-standardization & run PCAP Imputation BEFORE Scaling
-    is_already_standardized = DynamicPCAPImputer.is_already_standardized(raw_mat)
+    is_already_standardized = (
+        bool(req.is_standardized)
+        if req.is_standardized is not None
+        else DynamicPCAPImputer.is_already_standardized(raw_mat)
+    )
     if is_already_standardized:
         raw_for_ood = np.clip(
             np.nan_to_num(raw_mat.astype(np.float32), nan=0.0, posinf=15.0, neginf=-5.0),
@@ -792,7 +798,7 @@ def predict_sequence(req: PredictRequest):
         inp_t = torch.from_numpy(w).unsqueeze(0).float().to(DEVICE)
         with torch.no_grad():
             wm_p = torch.softmax(world_model(inp_t)["class_logits"], dim=-1).squeeze(0).cpu().numpy()
-        _, cal_p = _blend_and_calibrate(wm_p, w[-1:])
+        _, _, cal_p = _blend_and_calibrate(wm_p, w[-1:])
         threat_val = float(1.0 - cal_p[0])
         threat_trajectory.append(round(threat_val, 4))
 
@@ -808,7 +814,7 @@ def predict_sequence(req: PredictRequest):
         pred_next_state = out["predicted_next_state"].squeeze(0).cpu().numpy()
 
     # 2 & 3. Dual-Engine Blend + Nelder-Mead Optimal Class Calibration
-    blended_probs, calibrated_probs = _blend_and_calibrate(wm_probs, last_step)
+    sec_probs, blended_probs, calibrated_probs = _blend_and_calibrate(wm_probs, last_step)
 
     pred_class_idx = int(np.argmax(calibrated_probs))
     pred_class_name = classes_list[pred_class_idx]
@@ -836,7 +842,7 @@ def predict_sequence(req: PredictRequest):
             k_next_s = k_out["predicted_next_state"] # [1, 84]
             k_wm_probs = torch.softmax(k_out["class_logits"], dim=-1).squeeze(0).cpu().numpy()
 
-            _, k_calibrated = _blend_and_calibrate(k_wm_probs, k_next_s.cpu().numpy())
+            _, _, k_calibrated = _blend_and_calibrate(k_wm_probs, k_next_s.cpu().numpy())
 
             k_threat = round(float(1.0 - k_calibrated[0]), 4)
             projected_k_steps.append(k_threat)
@@ -1002,11 +1008,33 @@ async def predict_file(
     k_steps: int = 4,
     host_ip: str = "192.168.10.8"
 ):
+    import tempfile
     content = await file.read()
+    filename = file.filename or "telemetry.csv"
+    if filename.lower().endswith((".pcap", ".pcapng")):
+        with tempfile.NamedTemporaryFile(suffix=".pcap", delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+        try:
+            pcap_res = pcap_extractor.extract_pcap_to_state_sequence(tmp_path)
+            seq = pcap_res.get("state_sequence")
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+        return predict_sequence(PredictRequest(
+            state_sequence=seq,
+            filename=filename,
+            k_steps=k_steps,
+            host_ip=host_ip,
+            is_standardized=True,
+        ))
     raw_text = content.decode("utf-8", errors="ignore")
     return predict_sequence(PredictRequest(
         raw_csv_text=raw_text,
-        filename=file.filename,
+        filename=filename,
         k_steps=k_steps,
         host_ip=host_ip
     ))
@@ -1157,7 +1185,8 @@ async def ingest_telemetry_file(file: UploadFile = File(...)):
     is_pcap = filename.lower().endswith(".pcap") or filename.lower().endswith(".pcapng")
     
     detected_schema = "PCAP_STREAM" if is_pcap else "UNKNOWN"
-    domain_telemetry = {}
+    domain_telemetry: Dict[str, Any] = {}
+    pcap_meta: Dict[str, Any] = {}
 
     if is_pcap:
         import tempfile
