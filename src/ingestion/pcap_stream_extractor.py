@@ -64,12 +64,15 @@ class UniversalPCAPExtractor:
             src_ip = ip_layer.src
             dst_ip = ip_layer.dst
             ttl = float(ip_layer.ttl)
+            ip_frag = int(getattr(ip_layer, "frag", 0) or 0)
+            ip_mf = int(ip_layer.flags) & 0x01 if hasattr(ip_layer, "flags") else 0
             length = float(len(pkt))
 
             sport = 0
             dport = 0
             tcp_win = 0.0
             tcp_flags = 0
+            tcp_seq = None
 
             if pkt.haslayer(TCP):
                 tcp_count += 1
@@ -78,6 +81,7 @@ class UniversalPCAPExtractor:
                 dport = tcp_layer.dport
                 tcp_win = float(tcp_layer.window)
                 tcp_flags = int(tcp_layer.flags)
+                tcp_seq = int(tcp_layer.seq)
             elif pkt.haslayer(UDP):
                 udp_count += 1
                 udp_layer = pkt[UDP]
@@ -92,7 +96,9 @@ class UniversalPCAPExtractor:
                 "length": length,
                 "ttl": ttl,
                 "tcp_win": tcp_win,
-                "tcp_flags": tcp_flags
+                "tcp_flags": tcp_flags,
+                "tcp_seq": tcp_seq,
+                "is_fragment": (ip_frag > 0 or ip_mf > 0),
             }
 
             if flow_key not in flow_buckets:
@@ -109,44 +115,66 @@ class UniversalPCAPExtractor:
             if len(pkts) < 1:
                 continue
             
-            dur = max(0.001, pkts[-1]["time"] - pkts[0]["time"]) * 1000.0 # ms
+            dur_us = max(1.0, (pkts[-1]["time"] - pkts[0]["time"]) * 1e6) # microseconds
+            dur_sec = max(1e-6, dur_us / 1e6)
             lengths = [p["length"] for p in pkts]
             ttls = [p["ttl"] for p in pkts]
-            wins = [p["tcp_win"] for p in pkts]
+            wins = [p["tcp_win"] for p in pkts if p["tcp_win"] > 0]
             
             pkt_count = len(pkts)
             total_bytes = sum(lengths)
-            flow_iat = (dur / max(1, pkt_count - 1)) if pkt_count > 1 else 0.0
+            iats_us = [(pkts[i]["time"] - pkts[i - 1]["time"]) * 1e6 for i in range(1, pkt_count)]
             
-            # Count TCP flags
-            syn_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x02) != 0)
-            ack_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x10) != 0)
-            rst_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x04) != 0)
+            # Count TCP flags and retransmissions
             fin_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x01) != 0)
+            syn_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x02) != 0)
+            rst_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x04) != 0)
+            psh_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x08) != 0)
+            ack_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x10) != 0)
+            urg_count = sum(1 for p in pkts if (p["tcp_flags"] & 0x20) != 0)
+            seen_seqs = set()
+            retrans_count = 0
+            for p in pkts:
+                seq = p["tcp_seq"]
+                if seq is not None and p["length"] > 60:
+                    if seq in seen_seqs:
+                        retrans_count += 1
+                    else:
+                        seen_seqs.add(seq)
+            frag_present = 1.0 if any(p["is_fragment"] for p in pkts) else 0.0
             
-            # Construct 84-channel vector
+            # Construct canonical 84-channel vector matching schema.py & feature_columns.json
             vec = np.zeros(84, dtype=np.float32)
-            vec[0] = dur
+            vec[0] = dur_us
             vec[1] = pkt_count
             vec[2] = 0.0 # Bwd pkts
             vec[3] = total_bytes
-            vec[4] = np.mean(lengths)
-            vec[5] = np.std(lengths) if pkt_count > 1 else 0.0
-            vec[6] = max(lengths)
-            vec[7] = min(lengths)
-            vec[14] = (total_bytes / max(0.001, dur / 1000.0)) # bytes/sec
-            vec[15] = (pkt_count / max(0.001, dur / 1000.0))   # pkts/sec
-            vec[16] = flow_iat
-            vec[17] = np.std([pkts[i]["time"] - pkts[i-1]["time"] for i in range(1, len(pkts))]) * 1000.0 if pkt_count > 2 else 0.0
+            vec[4] = 0.0 # Total Length of Bwd Packets
+            vec[5] = max(lengths) # Fwd Packet Length Max
+            vec[6] = min(lengths) # Fwd Packet Length Min
+            vec[7] = float(np.mean(lengths)) # Fwd Packet Length Mean
+            vec[8] = float(np.std(lengths)) if pkt_count > 1 else 0.0 # Fwd Packet Length Std
+            vec[13] = float(total_bytes / dur_sec) # Flow Bytes/s
+            vec[14] = float(pkt_count / dur_sec)   # Flow Packets/s
+            vec[15] = float(np.mean(iats_us)) if iats_us else 0.0 # Flow IAT Mean
+            vec[16] = float(np.std(iats_us)) if len(iats_us) > 1 else 0.0 # Flow IAT Std
+            vec[17] = float(max(iats_us)) if iats_us else 0.0 # Flow IAT Max
+            vec[18] = float(min(iats_us)) if iats_us else 0.0 # Flow IAT Min
+            vec[42] = float(fin_count) # FIN Flag Count
+            vec[43] = float(syn_count) # SYN Flag Count
+            vec[44] = float(rst_count) # RST Flag Count
+            vec[45] = float(psh_count) # PSH Flag Count
+            vec[46] = float(ack_count) # ACK Flag Count
+            vec[47] = float(urg_count) # URG Flag Count
             
-            # Dedicated Packet-level dynamics (Cols 77..83)
-            vec[77] = np.std(ttls) if pkt_count > 1 else 0.5 # TTL variance
-            vec[78] = np.mean(wins) if pkt_count > 0 else 64240.0 # TCP window mean
-            vec[79] = (syn_count / max(1, pkt_count)) # SYN ratio
-            vec[80] = (ack_count / max(1, pkt_count)) # ACK ratio
-            vec[81] = (rst_count / max(1, pkt_count)) # RST ratio
-            vec[82] = (fin_count / max(1, pkt_count)) # FIN ratio
-            vec[83] = np.std(wins) if pkt_count > 1 else 0.0 # TCP window std
+            # Dedicated canonical packet-level dynamics (Cols 77..83)
+            vec[77] = float(np.mean(ttls)) if pkt_count > 0 else 64.0          # ttl_mean
+            vec[78] = float(np.var(ttls)) if pkt_count > 1 else 0.0            # ttl_variance
+            vec[79] = float(np.mean(wins)) if wins else 0.0                    # tcp_window_mean
+            vec[80] = float(np.min(wins)) if wins else 0.0                     # tcp_window_min
+            vec[81] = float(np.max(wins)) if wins else 0.0                     # tcp_window_max
+            vec[82] = frag_present                                             # ip_fragment_flag_present
+            vec[83] = float(retrans_count)                                     # retransmission_count
             
             extracted_flow_vectors.append(vec)
 
@@ -177,8 +205,12 @@ class UniversalPCAPExtractor:
             },
             "state_sequence": final_seq.tolist(),
             "packet_features": {
-                "ttl_variance_sample": float(np.mean(raw_mat[:, 77])),
-                "tcp_window_mean_sample": float(np.mean(raw_mat[:, 78])),
-                "syn_ratio_sample": float(np.mean(raw_mat[:, 79]))
+                "ttl_mean_sample": float(np.mean(raw_mat[:, 77])),
+                "ttl_variance_sample": float(np.mean(raw_mat[:, 78])),
+                "tcp_window_mean_sample": float(np.mean(raw_mat[:, 79])),
+                "tcp_window_min_sample": float(np.mean(raw_mat[:, 80])),
+                "tcp_window_max_sample": float(np.mean(raw_mat[:, 81])),
+                "syn_flag_count_sample": float(np.mean(raw_mat[:, 43])),
+                "retransmission_count_sample": float(np.mean(raw_mat[:, 83])),
             }
         }

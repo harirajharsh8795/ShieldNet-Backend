@@ -270,10 +270,13 @@ class CrossDatasetSchemaAdapter:
         elif source_schema == "CTU_13":
             mapping = self.ctu_to_canonical
             mapped_targets = {}
-            for src_col, target_col in mapping.items():
+            for src_col, target_cols in mapping.items():
                 if src_col in df.columns:
                     val = pd.to_numeric(df[src_col], errors="coerce").fillna(0.0).values
-                    mapped_targets[target_col] = val
+                    val = np.nan_to_num(val, nan=0.0, posinf=0.0, neginf=0.0)
+                    targets = [target_cols] if isinstance(target_cols, str) else list(target_cols)
+                    for target_col in targets:
+                        mapped_targets[target_col] = val
 
             for i, target_col in enumerate(self.canonical_columns):
                 if target_col in mapped_targets:

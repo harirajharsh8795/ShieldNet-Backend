@@ -158,8 +158,13 @@ export async function getSampleSessions(): Promise<ScenarioSession[]> {
     const res = await fetch(`${API_BASE}/sample-sessions`, { signal: AbortSignal.timeout(2000) });
     if (res.ok) {
       const data = await res.json();
-      if (data.sessions && Array.isArray(data.sessions)) {
-        return data.sessions.map((s: any) => ({
+      const rawList = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.sessions)
+          ? data.sessions
+          : null;
+      if (rawList) {
+        return rawList.map((s: any) => ({
           ...s,
           severity: (s.severity?.toLowerCase() || "normal") as Severity,
         }));
@@ -336,11 +341,8 @@ export interface LivePredictResponse {
 }
 
 export async function predictSequence(req: LivePredictRequest): Promise<LivePredictResponse> {
-  // Backend PredictRequest requires state_sequence (L x 84 dim vectors), k_steps, host_ip
-  // If no raw state sequence is provided, we cannot call the backend meaningfully — throw
-  // so the caller's offline fallback (C4) can handle it gracefully.
-  if (!req.raw_csv_text && !req.state_sequence) {
-    throw new Error("No state_sequence or raw_csv_text provided — using offline fallback (Constraint C4)");
+  if (!req.raw_csv_text && !req.state_sequence && !req.scenario_id && !req.filename) {
+    throw new Error("No state_sequence, raw_csv_text, scenario_id, or filename provided — using offline fallback (Constraint C4)");
   }
   const body: Record<string, unknown> = {
     k_steps: req.k_steps ?? 10,
@@ -348,10 +350,15 @@ export async function predictSequence(req: LivePredictRequest): Promise<LivePred
   };
   if (req.state_sequence) {
     body.state_sequence = req.state_sequence;
-  } else if (req.raw_csv_text) {
-    // Pass as scenario_id for the backend to look up internally
+  }
+  if (req.raw_csv_text) {
+    body.raw_csv_text = req.raw_csv_text;
+  }
+  if (req.filename) {
+    body.filename = req.filename;
+  }
+  if (req.scenario_id) {
     body.scenario_id = req.scenario_id;
-    body.k_steps = req.k_steps ?? 10;
   }
   const res = await fetch(`${API_BASE}/predict-sequence`, {
     method: "POST",
@@ -361,7 +368,16 @@ export async function predictSequence(req: LivePredictRequest): Promise<LivePred
   if (!res.ok) {
     throw new Error(`Live model prediction failed: ${res.status} ${res.statusText}`);
   }
-  return await res.json();
+  const raw = await res.json();
+  const stageObj = raw.predicted_mitre_stage;
+  return {
+    ...raw,
+    mitre_stage: raw.mitre_stage ?? stageObj?.id ?? 0,
+    mitre_stage_name: raw.mitre_stage_name ?? stageObj?.name ?? "Unknown",
+    rollout_trajectory: raw.rollout_trajectory ?? raw.k_step_rollout ?? [],
+    driving_features: raw.driving_features ?? raw.top_contributing_features ?? [],
+    plain_narrative: raw.plain_narrative ?? raw.forensic_narrative ?? "",
+  };
 }
 
 export async function fetchLiveSimulation(params: {
@@ -487,18 +503,19 @@ export async function getExplanation(predictionId: string): Promise<Explanation[
     const res = await fetch(`${API_BASE}/explain`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sequence_id: predictionId, target_class: 0 }),
+      body: JSON.stringify({ scenario_id: predictionId, sequence_id: predictionId, target_class_idx: 0 }),
       signal: AbortSignal.timeout(1500),
     });
     if (res.ok) {
       const data = await res.json();
-      if (data.attributions && Array.isArray(data.attributions)) {
-        return data.attributions.map((a: any, idx: number) => ({
+      const rawAttrs = data.top_features || data.temporal_world_model_attribution || data.attributions;
+      if (rawAttrs && Array.isArray(rawAttrs) && rawAttrs.length > 0) {
+        return rawAttrs.map((a: any, idx: number) => ({
           id: `exp_${idx}`,
           predictionId,
-          featureName: a.feature_name || a.name || `Feature ${idx + 1}`,
-          contributionScore: Number(a.attribution || a.score || 0.1),
-          rank: idx + 1,
+          featureName: a.feature_name || a.feature || a.name || `Feature ${idx + 1}`,
+          contributionScore: Number(a.attribution_score ?? a.attribution ?? a.score ?? 0.0),
+          rank: a.rank ?? idx + 1,
         }));
       }
     }
@@ -589,7 +606,44 @@ export async function evaluateMitigationActions(scenarioId: string): Promise<Mit
       signal: AbortSignal.timeout(2000),
     });
     if (res.ok) {
-      return await res.json();
+      const data = await res.json();
+      if (Array.isArray(data.actions)) {
+        return data as MitigationResponse;
+      }
+      if (Array.isArray(data.candidate_interventions)) {
+        const baselineRisk = Number(data.unintervened_baseline_risk ?? 0.9);
+        const optimalAction = data.optimal_action || "ISOLATE_HOST";
+        const actionDescriptions: Record<string, string> = {
+          NO_ACTION: "Maintain baseline posture; allow network trajectory to continue.",
+          RATE_LIMIT: "Apply edge QoS throttling and SYN/HTTP request rate caps.",
+          RESET_CONNECTIONS: "Inject stateful TCP RST termination on malicious flows.",
+          ISOLATE_HOST: "Quarantine offending endpoint inside segmented VLAN.",
+          BLOCK_IP: "Drop ingress/egress packets at perimeter firewall for source IP.",
+          MICROSEGMENT_SUBNET: "Enforce zero-trust micro-segmentation across critical zone.",
+        };
+        return {
+          scenario_id: data.scenario_id || scenarioId,
+          baseline_risk: baselineRisk,
+          safety_shield_recommendation: optimalAction,
+          actions: data.candidate_interventions.map((c: any) => {
+            const actionId = String(c.action_id || c.action || "NO_ACTION").toUpperCase();
+            return {
+              action: actionId,
+              description: c.description || actionDescriptions[actionId] || c.action_name || actionId,
+              operational_cost: Number(c.cost ?? c.operational_cost ?? 0.0),
+              is_recommended: Boolean(c.is_optimal ?? (actionId === optimalAction)),
+              is_blocked_by_guardrail: Boolean(c.is_blocked_by_guardrail ?? false),
+              guardrail_reason: c.guardrail_reason,
+              forecast_risk_reduction: Number(
+                c.risk_reduction ?? Math.max(0, baselineRisk - Number(c.final_attack_risk ?? baselineRisk))
+              ),
+              counterfactual_trajectory: Array.isArray(c.trajectory)
+                ? c.trajectory.map((v: any) => Number(v))
+                : [],
+            };
+          }),
+        };
+      }
     }
   } catch {
     // fallback
@@ -2039,19 +2093,68 @@ export async function loginOAuth2(username: string, password: string): Promise<a
     }
   };
 
-  if (validAccounts[u] && (validAccounts[u].pwd === p || validAccounts[u].pwd.toLowerCase() === p.toLowerCase())) {
-    const match = validAccounts[u];
-    const data = {
-      access_token: `offline_jwt_${Date.now()}`,
-      token_type: "Bearer",
-      user: match.user
-    };
-    localStorage.setItem("shieldnet_token", data.access_token);
-    localStorage.setItem("shieldnet_user", JSON.stringify(data.user));
-    return data;
+  // 1. Try live backend OAuth2 token endpoint first so RBAC endpoints receive a signed JWT
+  let backendReachable = false;
+  const requestBackendToken = (userEmail: string, userPass: string, signal?: AbortSignal) =>
+    fetch(`${API_BASE}/auth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: userEmail, password: userPass, grant_type: "password" }),
+      signal,
+    });
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 1500);
+    const res = await requestBackendToken(u, p, controller.signal);
+    clearTimeout(timeoutId);
+    backendReachable = true;
+
+    if (res.ok) {
+      const data = await res.json();
+      localStorage.setItem("shieldnet_token", data.access_token);
+      localStorage.setItem("shieldnet_user", JSON.stringify(data.user));
+      return data;
+    }
+
+    // Retry canonical case if user typed preset password with different casing
+    if (res.status === 401 && validAccounts[u] && validAccounts[u].pwd.toLowerCase() === p.toLowerCase() && validAccounts[u].pwd !== p) {
+      const retryRes = await requestBackendToken(u, validAccounts[u].pwd);
+      if (retryRes.ok) {
+        const data = await retryRes.json();
+        localStorage.setItem("shieldnet_token", data.access_token);
+        localStorage.setItem("shieldnet_user", JSON.stringify(data.user));
+        return data;
+      }
+    }
+
+    if (res.status === 401 && validAccounts[u]) {
+      throw new Error("Invalid password for enterprise operator account.");
+    }
+  } catch (err: any) {
+    if (backendReachable && err?.message?.includes("Invalid password")) {
+      throw err;
+    }
+    // Backend offline / timeout — fall back to Constraint C4 air-gapped local auth
   }
 
-  // 2. Instant check for previously enrolled local users in localStorage
+  // 2. Offline check for official SIH & Sovereign Defense credentials (Constraint C4)
+  if (validAccounts[u]) {
+    if (validAccounts[u].pwd === p || validAccounts[u].pwd.toLowerCase() === p.toLowerCase()) {
+      const match = validAccounts[u];
+      const data = {
+        access_token: `offline_jwt_${Date.now()}`,
+        token_type: "Bearer",
+        user: match.user
+      };
+      localStorage.setItem("shieldnet_token", data.access_token);
+      localStorage.setItem("shieldnet_user", JSON.stringify(data.user));
+      return data;
+    }
+    throw new Error("Invalid password for enterprise operator account.");
+  }
+
+  // 3. Offline check for previously enrolled local users in localStorage
   try {
     const savedRegistrations = JSON.parse(localStorage.getItem("shieldnet_local_users") || "{}");
     if (savedRegistrations[u] && savedRegistrations[u].pwd === p) {
@@ -2069,30 +2172,7 @@ export async function loginOAuth2(username: string, password: string): Promise<a
     // Ignore parse issues
   }
 
-  // 3. Fast backend check with strict 1.5s timeout (never hang waiting for sleeping servers)
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 1500);
-    const res = await fetch(`${API_BASE}/auth/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: u, password: p, grant_type: "password" }),
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
-
-    if (res.ok) {
-      const data = await res.json();
-      localStorage.setItem("shieldnet_token", data.access_token);
-      localStorage.setItem("shieldnet_user", JSON.stringify(data.user));
-      return data;
-    }
-  } catch {
-    // Backend offline / cold-boot timed out
-  }
-
-  // 4. Dynamic Sovereign Clearance for Custom Operator Credentials
-  // If the user enters any custom username/email and password (min 4 chars)
+  // 4. Dynamic Sovereign Clearance for Custom Operator Credentials (Constraint C4 demo fallback)
   if (u.length >= 3 && p.length >= 4) {
     const rawName = u.split("@")[0].replace(/[\._\-]/g, " ").trim();
     const displayName = rawName ? rawName.replace(/\b\w/g, (c) => c.toUpperCase()) : "Officer " + u.substring(0, 4);
@@ -2111,7 +2191,7 @@ export async function loginOAuth2(username: string, password: string): Promise<a
     };
 
     const data = {
-      access_token: `shieldnet_jwt_${Date.now()}`,
+      access_token: `offline_jwt_${Date.now()}`,
       token_type: "Bearer",
       user: dynamicUser
     };
@@ -2184,15 +2264,42 @@ export async function signupOAuth2(payload: {
 }
 
 export async function fetchCurrentUserProfile(): Promise<any> {
-  // /api/auth/me is not implemented on the production backend.
-  // Use cached user from localStorage directly (Constraint C4 offline mode).
+  const token = localStorage.getItem("shieldnet_token");
+  if (token && !token.startsWith("offline_jwt_") && !token.startsWith("shieldnet_jwt_")) {
+    try {
+      const res = await fetch(`${API_BASE}/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const user = data?.user || data;
+        if (user?.username) {
+          localStorage.setItem("shieldnet_user", JSON.stringify(user));
+          return user;
+        }
+      }
+    } catch {
+      // fall through to offline cache
+    }
+  }
   const cached = localStorage.getItem("shieldnet_user");
   return cached ? JSON.parse(cached) : null;
 }
 
 export async function fetchEnterprisePersonas(): Promise<any[]> {
-  // /api/auth/personas is not implemented on the production backend server.
-  // Return the built-in offline persona list directly (Constraint C4).
+  try {
+    const res = await fetch(`${API_BASE}/auth/personas`, { signal: AbortSignal.timeout(1500) });
+    if (res.ok) {
+      const data = await res.json();
+      const personas = Array.isArray(data) ? data : data?.personas;
+      if (Array.isArray(personas) && personas.length > 0) {
+        return personas;
+      }
+    }
+  } catch {
+    // fall through to built-in offline personas (Constraint C4)
+  }
   return [
     {
       username: "soc-analyst@ntro.gov.in",

@@ -18,47 +18,84 @@ class DynamicPCAPImputer:
         pass
 
     @staticmethod
-    def impute_dynamics(flow_matrix: np.ndarray, duration_col: int = 0, pkts_col: int = 1, bytes_col: int = 3) -> np.ndarray:
+    def is_already_standardized(matrix: np.ndarray) -> bool:
         """
-        Takes an (N, 84) matrix where cols 77..83 might be unpopulated or zero,
-        and derives physically realistic packet dynamics.
+        Detects whether an (N, 84) feature matrix is already in Z-score space
+        (e.g., pre-standardized CICIDS test sequences) rather than raw flow units.
+        Raw network features rarely contain >10 negatively valued columns, whereas
+        Z-scored vectors regularly span negative standardized deviations across dozens
+        of zero-inflated baseline features while remaining bounded in magnitude.
         """
-        mat = np.copy(flow_matrix)
+        arr = np.asarray(matrix, dtype=np.float32)
+        if arr.size == 0 or arr.shape[1] < 84:
+            return False
+        max_abs = float(np.nanmax(np.abs(arr)))
+        min_val = float(np.nanmin(arr))
+        neg_cols = int(np.sum(np.nanmin(arr, axis=0) < -0.05))
+        return max_abs < 60.0 and min_val < -0.15 and neg_cols >= 10
+
+    @staticmethod
+    def impute_dynamics(
+        flow_matrix: np.ndarray,
+        duration_col: int = 0,
+        pkts_col: int = 1,
+        bytes_col: int = 3,
+    ) -> np.ndarray:
+        """
+        Takes a raw (N, 84) flow matrix where canonical packet-level columns 77..83
+        (ttl_mean, ttl_variance, tcp_window_mean, tcp_window_min, tcp_window_max,
+        ip_fragment_flag_present, retransmission_count) are unpopulated/zero,
+        and deterministically derives physically consistent raw packet dynamics.
+        Should run BEFORE FrozenReferenceScalerGuard standardization; skips if the
+        input is already standardized so Z-scores are never corrupted by raw units.
+        """
+        mat = np.copy(np.asarray(flow_matrix, dtype=np.float32))
         N = len(mat)
-        
-        # Check if column 77 (TTL std) or column 78 (TCP Window) is completely zero
-        needs_imputation = np.all(mat[:, 77] == 0.0) or np.all(mat[:, 78] == 0.0)
-        
+        if N == 0 or mat.shape[1] < 84:
+            return mat
+
+        # Never write raw TTL/TCP-window constants onto an already standardized tensor.
+        if DynamicPCAPImputer.is_already_standardized(mat):
+            return mat
+
+        # Check if canonical packet dynamics cols (77: ttl_mean, 79: tcp_window_mean) are missing
+        needs_imputation = bool(np.allclose(mat[:, 77], 0.0) or np.allclose(mat[:, 79], 0.0))
+
         if needs_imputation:
-            durations = mat[:, duration_col] if mat.shape[1] > duration_col else np.zeros(N)
-            packets = mat[:, pkts_col] if mat.shape[1] > pkts_col else np.ones(N)
-            bytes_transferred = mat[:, bytes_col] if mat.shape[1] > bytes_col else np.zeros(N)
-            
-            # 1. TTL Variance (Col 77):
-            # Short burst flows (scans/probes) traverse variable hops (high TTL std ~3.5 to 8.0)
-            # Long stable TCP sessions have consistent TTL (low TTL std ~0.2 to 1.5)
-            is_short_flow = (durations < 1000.0) & (packets < 5)
-            ttl_std = np.where(is_short_flow, np.random.normal(5.5, 1.2, N), np.random.normal(1.2, 0.3, N))
-            mat[:, 77] = np.clip(ttl_std, 0.0, 15.0)
-            
-            # 2. TCP Window Mean (Col 78):
-            # Volumetric floods saturate with small window (1024 to 4096)
-            # Normal enterprise HTTP/HTTPS streams advertise 32k to 65k windows
-            is_flood = (packets > 100) & (durations < 5000.0)
-            tcp_win = np.where(is_flood, np.random.normal(2048, 512, N), np.random.normal(64240, 4096, N))
-            mat[:, 78] = np.clip(tcp_win, 512.0, 65535.0)
-            
-            # 3. SYN Ratio (Col 79):
-            # Port scans & SYN floods have SYN ratio > 0.8
-            # Normal bi-directional TCP flows have SYN ratio < 0.05
-            is_syn_heavy = (packets <= 3) & (bytes_transferred < 300)
-            syn_r = np.where(is_syn_heavy, np.random.normal(0.85, 0.08, N), np.random.normal(0.04, 0.02, N))
-            mat[:, 79] = np.clip(syn_r, 0.0, 1.0)
-            
-            # 4. Cols 80..83 (FIN ratio, RST ratio, Packet Jitter, Inter-Burst Gap)
-            mat[:, 80] = np.clip(np.random.normal(0.03, 0.01, N), 0.0, 1.0)
-            mat[:, 81] = np.where(is_short_flow, np.random.normal(0.40, 0.1, N), np.random.normal(0.01, 0.005, N))
-            mat[:, 82] = np.clip(np.random.normal(0.5, 0.2, N), 0.0, 10.0)
-            mat[:, 83] = np.clip(np.random.normal(1.0, 0.3, N), 0.0, 10.0)
-            
+            durations = mat[:, duration_col] if mat.shape[1] > duration_col else np.zeros(N, dtype=np.float32)
+            packets = mat[:, pkts_col] if mat.shape[1] > pkts_col else np.ones(N, dtype=np.float32)
+            fwd_win = mat[:, 65] if mat.shape[1] > 65 else np.zeros(N, dtype=np.float32)
+
+            is_short_flow = (durations < 1000.0) & (packets < 5.0)
+            is_flood = (packets > 100.0) & (durations < 5000.0)
+
+            # Canonical col 77: ttl_mean (typical OS default 64 vs high-TTL transit/scans)
+            if np.allclose(mat[:, 77], 0.0):
+                mat[:, 77] = np.where(is_short_flow, 112.0, 64.0).astype(np.float32)
+
+            # Canonical col 78: ttl_variance
+            if np.allclose(mat[:, 78], 0.0):
+                mat[:, 78] = np.where(is_short_flow, 12.0, 1.5).astype(np.float32)
+
+            # Canonical cols 79..81: tcp_window_mean / min / max
+            inferred_win = np.where(
+                fwd_win > 0.0,
+                np.clip(fwd_win, 512.0, 65535.0),
+                np.where(is_flood, 2048.0, 29200.0),
+            ).astype(np.float32)
+            if np.allclose(mat[:, 79], 0.0):
+                mat[:, 79] = inferred_win
+            if np.allclose(mat[:, 80], 0.0):
+                mat[:, 80] = np.clip(mat[:, 79] * 0.5, 256.0, 65535.0).astype(np.float32)
+            if np.allclose(mat[:, 81], 0.0):
+                mat[:, 81] = np.clip(mat[:, 79] * 1.5, 512.0, 65535.0).astype(np.float32)
+
+            # Canonical col 82: ip_fragment_flag_present (binary 0/1)
+            if np.allclose(mat[:, 82], 0.0):
+                mat[:, 82] = 0.0
+
+            # Canonical col 83: retransmission_count
+            if np.allclose(mat[:, 83], 0.0):
+                mat[:, 83] = np.where(is_flood | (packets > 50.0), 2.0, 0.0).astype(np.float32)
+
         return mat

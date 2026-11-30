@@ -215,6 +215,77 @@ def resolve_mitre_stage(threat_prob: float, class_name: str, mitre_logits: np.nd
     else:
         return 1  # Default to Reconnaissance if threat is high
 
+def resolve_world_model_checkpoint(expected_classes: int = 13) -> Path:
+    """
+    Selects the active multi-class World Model checkpoint.
+    Validates optional world_model_grand_omni.pt checkpoints before preferring them
+    over world_model_v1.pt so binary-collapsed training artifacts are never served.
+    """
+    omni_path = CHECKPOINT_DIR / "world_model_grand_omni.pt"
+    v1_path = CHECKPOINT_DIR / "world_model_v1.pt"
+    if omni_path.exists():
+        try:
+            ckpt = torch.load(omni_path, map_location="cpu", weights_only=False)
+            sd = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else {}
+            bias = sd.get("class_head.4.bias")
+            weight = sd.get("class_head.4.weight")
+            if (
+                weight is not None
+                and bias is not None
+                and len(bias) == expected_classes
+                and len(weight) == expected_classes
+            ):
+                # Reject binary-only runs where classes 2..N-1 stayed collapsed below -1.0.
+                tail_max_bias = float(bias[2:].max().item()) if expected_classes > 2 else 0.0
+                if not (float(bias[1].item()) > 0.0 and tail_max_bias < -1.0):
+                    return omni_path
+        except Exception:
+            pass
+    return v1_path
+
+
+def _extract_secondary_class_coefs(model: Any, target_class_idx: int) -> Optional[np.ndarray]:
+    """Maps a logical class ID to the corresponding row in secondary_model.coef_."""
+    if model is None or not hasattr(model, "coef_"):
+        return None
+    coef_matrix = model.coef_
+    model_classes = getattr(model, "classes_", None)
+    if model_classes is not None:
+        matches = np.where(np.asarray(model_classes) == target_class_idx)[0]
+        if len(matches) == 0:
+            return None
+        row_idx = int(matches[0])
+    else:
+        row_idx = target_class_idx
+    if 0 <= row_idx < len(coef_matrix):
+        return coef_matrix[row_idx]
+    return None
+
+
+def _blend_and_calibrate(wm_probs: np.ndarray, step_vec: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Combines primary World Model and secondary LogReg probabilities, then applies Nelder-Mead calibration."""
+    if secondary_model is not None and hasattr(secondary_model, "predict_proba"):
+        sec_raw = secondary_model.predict_proba(step_vec)[0]
+        sec_p = np.zeros(len(classes_list), dtype=np.float32)
+        sec_classes = getattr(secondary_model, "classes_", range(len(sec_raw)))
+        for idx, cls_id in enumerate(sec_classes):
+            c_idx = int(cls_id)
+            if 0 <= c_idx < len(sec_p):
+                sec_p[c_idx] = sec_raw[idx]
+        blended = 0.6 * wm_probs + 0.4 * sec_p
+    else:
+        blended = wm_probs
+
+    if optimal_class_weights_vec is not None and len(optimal_class_weights_vec) == len(blended):
+        calibrated = blended * optimal_class_weights_vec
+        total = float(np.sum(calibrated))
+        if total > 0:
+            calibrated = calibrated / total
+    else:
+        calibrated = blended
+    return blended, calibrated
+
+
 def load_system_assets():
     global world_model, secondary_model, dual_explainer, cf_engine, classes_list, features_list, cached_benchmark_data, cached_sample_sessions
     
@@ -229,10 +300,8 @@ def load_system_assets():
         classes_list = ["BENIGN", "Bot", "DDoS", "DoS GoldenEye", "DoS Hulk", "DoS Slowhttptest", "DoS slowloris", "FTP-Patator", "Heartbleed", "Infiltration", "PortScan", "SSH-Patator", "Web Attack - Brute Force"]
         features_list = [f"feat_{i}" for i in range(84)]
         
-    # 2. Load World Model Checkpoint (Prioritize 21.52M Grand Omni Champion)
-    wm_path = CHECKPOINT_DIR / "world_model_grand_omni.pt"
-    if not wm_path.exists():
-        wm_path = CHECKPOINT_DIR / "world_model_v1.pt"
+    # 2. Load Validated Multi-Class World Model Checkpoint
+    wm_path = resolve_world_model_checkpoint(len(classes_list))
     if wm_path.exists():
         world_model = WorldModel(
             input_size=84,
@@ -592,7 +661,7 @@ def get_runtime_status():
         "vram_allocated_mb": vram_used_mb,
         "vram_total_mb": vram_total_mb,
         "vram_cap_budget_mb": 14336.0 if has_cuda else 0.0,
-        "active_checkpoint": "world_model_grand_omni.pt" if (CHECKPOINT_DIR / "world_model_grand_omni.pt").exists() else "world_model_v1.pt",
+        "active_checkpoint": resolve_world_model_checkpoint(len(classes_list) or 13).name,
         "features": {
             "hierarchical_temporal_windows": True,
             "bayesian_uncertainty_rollouts": True,
@@ -698,9 +767,19 @@ def predict_sequence(req: PredictRequest):
     if raw_mat.ndim != 2 or raw_mat.shape[1] != 84:
         raise HTTPException(status_code=400, detail=f"Expected input shape (L, 84), got {raw_mat.shape}")
 
-    # Section 6 Hardening: Apply Scaler Guard & PCAP Dynamic Imputation
-    guarded_seq = scaler_guard.guard_batch(raw_mat)
-    imputed_seq = DynamicPCAPImputer.impute_dynamics(guarded_seq)
+    # Section 6 Hardening: Prevent double-standardization & run PCAP Imputation BEFORE Scaling
+    is_already_standardized = DynamicPCAPImputer.is_already_standardized(raw_mat)
+    if is_already_standardized:
+        raw_for_ood = np.clip(
+            np.nan_to_num(raw_mat.astype(np.float32), nan=0.0, posinf=15.0, neginf=-5.0),
+            -5.0,
+            15.0,
+        )
+        imputed_seq = raw_for_ood
+    else:
+        raw_imputed = DynamicPCAPImputer.impute_dynamics(raw_mat)
+        raw_for_ood = raw_imputed
+        imputed_seq = scaler_guard.guard_batch(raw_imputed)
     L = len(imputed_seq)
 
     # Compute step-by-step threat trajectory across all timesteps in the sequence
@@ -713,15 +792,8 @@ def predict_sequence(req: PredictRequest):
         inp_t = torch.from_numpy(w).unsqueeze(0).float().to(DEVICE)
         with torch.no_grad():
             wm_p = torch.softmax(world_model(inp_t)["class_logits"], dim=-1).squeeze(0).cpu().numpy()
-        if secondary_model is not None and hasattr(secondary_model, "predict_proba"):
-            sec_raw = secondary_model.predict_proba(w[-1:])[0]
-            sec_p = np.zeros(len(classes_list), dtype=np.float32)
-            sec_classes = getattr(secondary_model, "classes_", range(len(sec_raw)))
-            sec_p[sec_classes] = sec_raw
-            blend = 0.6 * wm_p + 0.4 * sec_p
-        else:
-            blend = wm_p
-        threat_val = float(1.0 - blend[0])
+        _, cal_p = _blend_and_calibrate(wm_p, w[-1:])
+        threat_val = float(1.0 - cal_p[0])
         threat_trajectory.append(round(threat_val, 4))
 
     # Evaluate final window for forward prediction & rollouts
@@ -735,30 +807,12 @@ def predict_sequence(req: PredictRequest):
         mitre_logits = out["mitre_logits"].squeeze(0).cpu().numpy()
         pred_next_state = out["predicted_next_state"].squeeze(0).cpu().numpy()
 
-    # 2. Secondary Tabular Forward Pass
-    if secondary_model is not None and hasattr(secondary_model, "predict_proba"):
-        sec_raw_probs = secondary_model.predict_proba(last_step)[0]
-        sec_probs = np.zeros(len(classes_list), dtype=np.float32)
-        sec_classes = getattr(secondary_model, "classes_", range(len(sec_raw_probs)))
-        sec_probs[sec_classes] = sec_raw_probs
-    else:
-        sec_probs = wm_probs
-
-    # 3. Dual-Engine Soft Averaging Blend (0.6 WM + 0.4 Secondary)
-    blended_probs = 0.6 * wm_probs + 0.4 * sec_probs
-
-    # 3b. Apply Nelder-Mead Optimal Class Calibration
-    if optimal_class_weights_vec is not None and len(optimal_class_weights_vec) == len(blended_probs):
-        calibrated_probs = blended_probs * optimal_class_weights_vec
-        s = float(np.sum(calibrated_probs))
-        if s > 0:
-            calibrated_probs = calibrated_probs / s
-    else:
-        calibrated_probs = blended_probs
+    # 2 & 3. Dual-Engine Blend + Nelder-Mead Optimal Class Calibration
+    blended_probs, calibrated_probs = _blend_and_calibrate(wm_probs, last_step)
 
     pred_class_idx = int(np.argmax(calibrated_probs))
     pred_class_name = classes_list[pred_class_idx]
-    threat_prob = threat_trajectory[-1] if threat_trajectory else float(1.0 - calibrated_probs[0])
+    threat_prob = threat_trajectory[-1] if threat_trajectory else round(float(1.0 - calibrated_probs[0]), 4)
     pred_stage_idx = resolve_mitre_stage(threat_prob, pred_class_name, mitre_logits)
 
     # Severity classification
@@ -782,19 +836,13 @@ def predict_sequence(req: PredictRequest):
             k_next_s = k_out["predicted_next_state"] # [1, 84]
             k_wm_probs = torch.softmax(k_out["class_logits"], dim=-1).squeeze(0).cpu().numpy()
 
-            if secondary_model is not None:
-                k_sec_raw = secondary_model.predict_proba(k_next_s.cpu().numpy())[0]
-                k_sec_probs = np.zeros(len(classes_list), dtype=np.float32)
-                k_sec_probs[getattr(secondary_model, "classes_", range(len(k_sec_raw)))] = k_sec_raw
-                k_blend = 0.6 * k_wm_probs + 0.4 * k_sec_probs
-            else:
-                k_blend = k_wm_probs
+            _, k_calibrated = _blend_and_calibrate(k_wm_probs, k_next_s.cpu().numpy())
 
-            k_threat = round(float(1.0 - k_blend[0]), 4)
+            k_threat = round(float(1.0 - k_calibrated[0]), 4)
             projected_k_steps.append(k_threat)
             confidence = float(np.clip(1.0 - (k * 0.06), 0.50, 1.00))
 
-            k_pred_class_idx = int(np.argmax(k_blend))
+            k_pred_class_idx = int(np.argmax(k_calibrated))
             k_pred_class = classes_list[k_pred_class_idx] if k_pred_class_idx < len(classes_list) else "Unknown"
             k_mitre_logits = k_out["mitre_logits"].squeeze(0).cpu().numpy()
             k_stage_idx = resolve_mitre_stage(k_threat, k_pred_class, k_mitre_logits)
@@ -845,19 +893,20 @@ def predict_sequence(req: PredictRequest):
         except Exception:
             pass
 
-    if not driving_features and secondary_model is not None and hasattr(secondary_model, "coef_"):
-        coefs = secondary_model.coef_[pred_class_idx]
-        top_idx = np.argsort(np.abs(coefs * last_step[0]))[::-1][:5]
-        driving_features = [
-            {
-                "feature": features_list[i] if i < len(features_list) else f"feature_{i}",
-                "score": round(float(coefs[i] * last_step[0][i]), 4),
-                "rank": rank + 1,
-                "impact": "Elevating" if coefs[i] * last_step[0][i] > 0 else "Mitigating"
-            }
-            for rank, i in enumerate(top_idx)
-        ]
-        plain_narrative = f"Top telemetry forensic drivers for {pred_class_name} based on instant feature contributions."
+    if not driving_features:
+        coefs = _extract_secondary_class_coefs(secondary_model, pred_class_idx)
+        if coefs is not None:
+            top_idx = np.argsort(np.abs(coefs * last_step[0]))[::-1][:5]
+            driving_features = [
+                {
+                    "feature": features_list[i] if i < len(features_list) else f"feature_{i}",
+                    "score": round(float(coefs[i] * last_step[0][i]), 4),
+                    "rank": rank + 1,
+                    "impact": "Elevating" if coefs[i] * last_step[0][i] > 0 else "Mitigating"
+                }
+                for rank, i in enumerate(top_idx)
+            ]
+            plain_narrative = f"Top telemetry forensic drivers for {pred_class_name} based on instant feature contributions."
 
     # 6. MITRE & Defense Synthesis
     mitre_reasoning = mitre_reasoner.explain_attack_progression(
@@ -881,7 +930,7 @@ def predict_sequence(req: PredictRequest):
     )
 
     # 7. Out-of-Distribution Guard
-    ood_res = ood_detector.evaluate_vector(last_step[0])
+    ood_res = ood_detector.evaluate_vector(raw_for_ood[-1], is_standardized=is_already_standardized)
     if ood_res.get("is_ood", False):
         penalty = ood_res.get("confidence_penalty", 0.20)
         threat_prob = round(max(0.05, threat_prob * (1.0 - penalty)), 4)
@@ -1608,9 +1657,7 @@ async def register_evidence(req: EvidenceRegisterRequest):
         evidence_hash = hash_bytes_sha256(f"{inc_id}-{req.evidence_name}-{time.time()}".encode())
 
     # Model supply chain provenance hash
-    wm_path = CHECKPOINT_DIR / "world_model_grand_omni.pt"
-    if not wm_path.exists():
-        wm_path = CHECKPOINT_DIR / "world_model_v1.pt"
+    wm_path = resolve_world_model_checkpoint(len(classes_list) or 13)
     model_proof = hash_model_weights(wm_path)
     model_hash = model_proof.get("sha256", "UNKNOWN")
 
@@ -1813,9 +1860,7 @@ async def get_model_provenance():
     Returns cryptographic SHA-256 hashes of deployed neural weights
     and feature preprocessors to prove zero model tampering.
     """
-    wm_path = CHECKPOINT_DIR / "world_model_grand_omni.pt"
-    if not wm_path.exists():
-        wm_path = CHECKPOINT_DIR / "world_model_v1.pt"
+    wm_path = resolve_world_model_checkpoint(len(classes_list) or 13)
     sec_path = CHECKPOINT_DIR / "ensemble_logreg.joblib"
     scaler_path = CHECKPOINT_DIR / "scaler.joblib"
 
@@ -1983,17 +2028,10 @@ async def register_user_endpoint(req: RegisterRequest):
         return idp_server.issue_token_pair(user)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Registration error: {str(e)}")
-
-
-@app.get("/api/auth/me")
-async def get_current_user_profile(user: Dict[str, Any] = Depends(get_current_user)):
-    """OIDC UserInfo / Introspection endpoint returning clearance level and RBAC permissions."""
-    return {
-        "status": "AUTHENTICATED",
-        "user": user
-    }
 
 
 @app.get("/api/auth/.well-known/openid-configuration")

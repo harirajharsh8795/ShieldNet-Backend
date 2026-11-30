@@ -235,9 +235,30 @@ class SymbolicMitreReasoner:
         5. Lifecycle transition dynamics
         """
         if predicted_class == "BENIGN":
+            top_driver_name = top_features[0]["feature_name"] if top_features else "Flow IAT Mean"
+            top_driver_attr = float(top_features[0]["attribution_score"]) if top_features else 0.0
+            narrative = (
+                f"Host {host_ip} is exhibiting stationary baseline telemetry consistent with "
+                "normal enterprise network operations."
+            )
             return {
                 "status": "NORMAL",
-                "narrative": f"Host {host_ip} is exhibiting stationary baseline telemetry consistent with normal enterprise network operations.",
+                "host_ip": host_ip,
+                "target_ip": target_ip,
+                "predicted_class": "BENIGN",
+                "confidence": round(confidence * 100, 1),
+                "mitre_stage_id": 0,
+                "mitre_stage_name": "Benign",
+                "mitre_tactic_id": "TA0000",
+                "mitre_tactic_name": "Normal Operations",
+                "mitre_technique_id": "N/A",
+                "mitre_technique_name": "Baseline Telemetry",
+                "lifecycle_transition": "Stationary (Normal Operations -> Normal Operations)",
+                "risk_acceleration": "Low (0.0x Stationary Baseline)",
+                "top_driving_feature": top_driver_name,
+                "attribution_magnitude": round(top_driver_attr, 4),
+                "forensic_narrative": narrative,
+                "narrative": narrative,
                 "mitre_technique": None,
                 "mitre_tactic": "Normal Operations",
                 "capec": None,

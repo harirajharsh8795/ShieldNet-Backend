@@ -165,10 +165,20 @@ class DualEngineExplainer:
         
         tabular_top_features = []
         if hasattr(self.secondary_model, "coef_"):
-            # Linear model coefficients
+            # Linear model coefficients (map logical class ID through model.classes_)
             target_class_idx = wm_explanation["predicted_class_index"]
-            if target_class_idx < len(self.secondary_model.coef_):
-                coefs = self.secondary_model.coef_[target_class_idx]
+            coef_matrix = self.secondary_model.coef_
+            model_classes = getattr(self.secondary_model, "classes_", None)
+            row_idx = None
+            if model_classes is not None:
+                matches = np.where(np.asarray(model_classes) == target_class_idx)[0]
+                if len(matches) > 0:
+                    row_idx = int(matches[0])
+            elif target_class_idx < len(coef_matrix):
+                row_idx = target_class_idx
+
+            if row_idx is not None and row_idx < len(coef_matrix):
+                coefs = coef_matrix[row_idx]
                 impacts = last_step * coefs
                 top_tab_idx = np.argsort(np.abs(impacts))[::-1][:5]
                 for rank, idx in enumerate(top_tab_idx):

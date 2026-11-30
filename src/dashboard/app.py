@@ -96,10 +96,18 @@ def load_models():
     
     models = {}
     
-    # Load the bundled champion checkpoint used by the FastAPI backend.
-    wm_path = PROJECT_ROOT / "models" / "checkpoints" / "world_model_grand_omni.pt"
-    if not wm_path.exists():
-        wm_path = PROJECT_ROOT / "models" / "checkpoints" / "world_model_v1.pt"
+    # Load the validated multi-class checkpoint used by the FastAPI backend.
+    wm_path = PROJECT_ROOT / "models" / "checkpoints" / "world_model_v1.pt"
+    omni_path = PROJECT_ROOT / "models" / "checkpoints" / "world_model_grand_omni.pt"
+    if omni_path.exists():
+        try:
+            _ckpt = torch.load(omni_path, map_location='cpu', weights_only=False)
+            _sd = _ckpt.get('model_state_dict', _ckpt) if isinstance(_ckpt, dict) else {}
+            _bias = _sd.get('class_head.4.bias')
+            if _bias is not None and len(_bias) == 13 and not (float(_bias[1].item()) > 0.0 and float(_bias[2:].max().item()) < -1.0):
+                wm_path = omni_path
+        except Exception:
+            pass
     if wm_path.exists():
         from src.world_model.model import WorldModel
         checkpoint = torch.load(wm_path, map_location='cpu', weights_only=False)

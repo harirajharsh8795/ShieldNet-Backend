@@ -52,14 +52,17 @@ class OODDetector:
                     import json
                     with open(col_path, "r") as f:
                         data = json.load(f)
-                    if "features" in data:
-                        self.feature_names = data["features"][:84]
+                    loaded_features = data.get("numeric_features") or data.get("features")
+                    if loaded_features:
+                        self.feature_names = loaded_features[:84]
                 except Exception:
                     pass
 
-    def evaluate_vector(self, x: np.ndarray) -> Dict[str, Any]:
+    def evaluate_vector(self, x: np.ndarray, is_standardized: bool = False) -> Dict[str, Any]:
         """
         Evaluates a single feature vector of dimension 84 (or sequence last step).
+        When is_standardized=True, x is already in reference Z-score space; otherwise
+        it is standardized against the stored reference mean and scale first.
         Returns drift metrics, OOD classification, and confidence penalty.
         """
         arr = np.asarray(x, dtype=np.float32).flatten()
@@ -68,8 +71,11 @@ class OODDetector:
         mean_slice = self.mean[:n]
         scale_slice = self.scale[:n] + 1e-6
         
-        # Standardized absolute Z-scores
-        z_scores = np.abs((arr[:n] - mean_slice) / scale_slice)
+        # Standardized absolute Z-scores (avoid double-standardizing z-scored vectors)
+        if is_standardized:
+            z_scores = np.abs(arr[:n])
+        else:
+            z_scores = np.abs((arr[:n] - mean_slice) / scale_slice)
         z_scores = np.nan_to_num(z_scores, nan=0.0, posinf=50.0, neginf=0.0)
         
         # Top drifting feature indices
